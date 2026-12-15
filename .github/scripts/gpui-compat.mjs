@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import { appendFile, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const zed = 'https://api.github.com/repos/zed-industries/zed';
-const repository = 'https://github.com/zed-industries/zed';
+const zedRepository = 'https://github.com/zed-industries/zed';
+const gpuiRepository = 'https://github.com/zed-industries/gpui';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 async function getJSON(url) {
@@ -17,8 +19,25 @@ async function getJSON(url) {
 }
 
 function commit(value) {
-  if (!/^[a-f0-9]{40}$/.test(value)) throw new Error('Expected a full Git commit SHA');
+  if (typeof value !== 'string' || !/^[a-f0-9]{40}$/.test(value)) {
+    throw new Error('Expected a full Git commit SHA');
+  }
   return value;
+}
+
+// After GPUI moved out of Zed, a lint fixture named gpui remained in the repo.
+// Read the actual workspace dependency at each Zed revision with Python 3.11+.
+async function zedTarget(get, target) {
+  const file = await get(`${zed}/contents/Cargo.toml?ref=${target.rev}`);
+  const dependency = execFileSync('python3', ['-c', `
+import json, sys, tomllib
+manifest = tomllib.load(sys.stdin.buffer)
+print(json.dumps(manifest["workspace"]["dependencies"].get("gpui", {})))
+`], { input: Buffer.from(file.content, 'base64'), encoding: 'utf8' });
+  const { git, path, rev, package: name = 'gpui' } = JSON.parse(dependency);
+  if (name === 'gpui' && path === 'crates/gpui' && !git) return target;
+  if (name === 'gpui' && git === gpuiRepository && !path) return { ...target, gpuiRev: commit(rev) };
+  throw new Error(`Unsupported GPUI dependency at Zed ${target.rev}`);
 }
 
 export async function resolveTargets(get = getJSON) {
@@ -36,19 +55,24 @@ export async function resolveTargets(get = getJSON) {
     .filter(version => !version.yanked && /^\d+\.\d+\.\d+$/.test(version.num))
     .sort((a, b) => b.num.localeCompare(a.num, 'en', { numeric: true }));
   if (!stable.length) throw new Error('No non-yanked stable gpui-pre release');
-  return [
-    { channel: 'zed-release', rev: commit(tagged.sha), tag: release.tag_name },
-    { channel: 'zed-main', rev: commit(main.sha) },
+  const releaseRev = commit(tagged.sha);
+  const mainRev = commit(main.sha);
+  return Promise.all([
+    zedTarget(get, { channel: 'zed-release', rev: releaseRev, tag: release.tag_name }),
+    zedTarget(get, { channel: 'zed-main', rev: mainRev }),
     { channel: 'gpui-pre', version: stable[0].num },
-  ];
+  ]);
 }
 
-function consumerManifest(target) {
+export function consumerManifest(target) {
   let dependency;
   if (target.channel === 'gpui-pre' && /^\d+\.\d+\.\d+$/.test(target.version)) {
     dependency = `package = "gpui-pre", version = "=${target.version}"`;
   } else if (['zed-release', 'zed-main'].includes(target.channel)) {
-    dependency = `package = "gpui", git = "${repository}", rev = "${commit(target.rev)}"`;
+    const external = target.gpuiRev !== undefined;
+    const repository = external ? gpuiRepository : zedRepository;
+    const rev = commit(external ? target.gpuiRev : target.rev);
+    dependency = `package = "gpui", git = "${repository}", rev = "${rev}"`;
   } else {
     throw new Error('Invalid compatibility target');
   }
