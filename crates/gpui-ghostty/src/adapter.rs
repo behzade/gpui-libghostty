@@ -34,6 +34,7 @@ macro_rules! bind_gpui {
             }
 
             impl gpui::EventEmitter<$crate::ProgramStatus> for Terminal {}
+            impl gpui::EventEmitter<$crate::TerminalTitle> for Terminal {}
 
             impl Terminal {
                 /// Spawns the configured command and attaches its native surface to `window`.
@@ -160,6 +161,9 @@ macro_rules! bind_gpui {
                                 // terminal pixels to repaint for this wakeup.
                                 terminal.surface.tick();
                                 terminal.service_clipboard(cx);
+                                if let Some(title) = wakeup.take_title() {
+                                    cx.emit(title);
+                                }
                                 if let Some(report) = wakeup.take_program_status() {
                                     cx.emit(report);
                                 }
