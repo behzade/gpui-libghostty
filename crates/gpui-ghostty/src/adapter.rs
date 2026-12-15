@@ -91,6 +91,19 @@ macro_rules! bind_gpui {
                     self.surface.is_alive()
                 }
 
+                /// Insert trusted text without changing focus or using the system clipboard.
+                pub fn send_text(&mut self, text: &std::ffi::CStr) {
+                    self.surface.text(text);
+                }
+
+                /// Send an unmodified Enter key to this surface.
+                pub fn send_enter(&mut self) {
+                    for action in [KeyAction::Press, KeyAction::Release] {
+                        self.surface
+                            .send_key(action, "enter", None, Modifiers::empty());
+                    }
+                }
+
                 /// Applies new colors to the running terminal without restarting its process.
                 ///
                 /// Ghostty re-derives its render state during the call, so the temporary
