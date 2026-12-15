@@ -33,6 +33,8 @@ macro_rules! bind_gpui {
                 _subscriptions: Vec<Subscription>,
             }
 
+            impl gpui::EventEmitter<$crate::ProgramStatus> for Terminal {}
+
             impl Terminal {
                 /// Spawns the configured command and attaches its native surface to `window`.
                 pub fn spawn<T: 'static>(
@@ -78,6 +80,8 @@ macro_rules! bind_gpui {
                             _subscriptions: subscriptions,
                         };
                         terminal.sync_focus(window);
+                        // A background terminal may receive reports before its first render.
+                        terminal.start_ticking(cx);
                         terminal
                     }))
                 }
@@ -156,6 +160,9 @@ macro_rules! bind_gpui {
                                 // terminal pixels to repaint for this wakeup.
                                 terminal.surface.tick();
                                 terminal.service_clipboard(cx);
+                                if let Some(report) = wakeup.take_program_status() {
+                                    cx.emit(report);
+                                }
                             });
                             if updated.is_err() {
                                 break;
@@ -288,7 +295,6 @@ macro_rules! bind_gpui {
                     cx: &mut Context<Self>,
                 ) -> impl IntoElement {
                     self.sync_focus(window);
-                    self.start_ticking(cx);
                     let terminal = cx.entity().downgrade();
                     let mut element = div()
                         .key_context("Terminal")

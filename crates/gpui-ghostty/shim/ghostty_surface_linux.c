@@ -37,7 +37,14 @@ typedef struct gpui_ghostty_surface {
     bool hidden_rendering;
     _Atomic bool alive;
     _Atomic uint64_t frame_count;
+    void (*program_status)(void *, const uint8_t *, size_t, const uint8_t *, size_t);
 } gpui_ghostty_surface;
+
+void gpui_ghostty_program_status(void *userdata, const uint8_t *status, size_t len,
+                                 const uint8_t *message, size_t message_len) {
+    gpui_ghostty_surface *surface = userdata;
+    surface->program_status(surface->wakeup_userdata, status, len, message, message_len);
+}
 
 static pthread_once_t ghostty_once = PTHREAD_ONCE_INIT;
 static int ghostty_init_result = -1;
@@ -189,7 +196,8 @@ gpui_ghostty_surface *gpui_ghostty_surface_linux_new(
     double scale_factor,
     void *wakeup_userdata,
     gpui_ghostty_wakeup_cb wakeup,
-    gpui_ghostty_approve_clipboard_cb approve_clipboard
+    gpui_ghostty_approve_clipboard_cb approve_clipboard,
+    void (*program_status)(void *, const uint8_t *, size_t, const uint8_t *, size_t)
 ) {
     pthread_once(&ghostty_once, initialize_ghostty);
     if (ghostty_init_result != GHOSTTY_SUCCESS || platform_userdata == NULL ||
@@ -211,6 +219,7 @@ gpui_ghostty_surface *gpui_ghostty_surface_linux_new(
     state->wakeup_userdata = wakeup_userdata;
     state->wakeup = wakeup;
     state->approve_clipboard = approve_clipboard;
+    state->program_status = program_status;
 
     state->config = ghostty_config_new();
     if (state->config == NULL) goto fail;
