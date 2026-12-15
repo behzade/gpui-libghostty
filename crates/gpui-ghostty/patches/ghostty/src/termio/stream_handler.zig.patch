@@ -1,0 +1,65 @@
+--- a/src/termio/stream_handler.zig
++++ b/src/termio/stream_handler.zig
+@@ -345,6 +345,7 @@
+             .report_pwd => try self.reportPwd(value.url),
+             .show_desktop_notification => try self.showDesktopNotification(value.title, value.body),
+             .progress_report => self.progressReport(value),
++            .program_status => self.programStatus(value),
+             .start_hyperlink => try self.startHyperlink(value.uri, value.id),
+             .clipboard_contents => try self.clipboardContents(value.kind, value.data),
+             .semantic_prompt => try self.semanticPrompt(value),
+@@ -385,7 +386,6 @@
+             .title_pop,
+             .kitty_dnd,
+             .osc_unknown,
+-            .program_status,
+             => {},
+         }
+     }
+@@ -942,6 +942,7 @@
+ 
+         // Clear the progress bar
+         self.progressReport(.{ .state = .remove });
++        self.sendProgramStatus("clear", "", "");
+     }
+ 
+     /// Record a Kitty clipboard protocol session grant so future
+@@ -1941,8 +1942,38 @@
+         // Note: we don't have to do a queueRender here because every
+         // processed stream will queue a render once it is done processing
+         // the read() syscall.
++    }
++
++    // The embedded surface's userdata is immutable for the IO thread's lifetime.
++    // The host copies the slices synchronously before the parser reuses them.
++    extern fn gpui_ghostty_program_status(?*anyopaque, [*]const u8, usize, [*]const u8, usize, [*]const u8, usize) void;
++
++    fn sendProgramStatus(self: *StreamHandler, state: []const u8, message: []const u8, title: []const u8) void {
++        gpui_ghostty_program_status(
++            self.surface_mailbox.surface.rt_surface.userdata,
++            state.ptr, state.len, message.ptr, message.len, title.ptr, title.len,
++        );
+     }
+ 
++    fn programStatus(self: *StreamHandler, cmd: terminal.osc.Command.ProgramStatus) void {
++        switch (cmd) {
++            .query => |terminator| switch (terminator) {
++                inline else => |t| self.messageWriter(.{ .write_stable = "\x1b]7501;" ++ terminal.osc.program_status.query_reply ++ comptime t.string() }),
++            },
++            .report => |report| {
++                // A child record must never replace or clear the root badge.
++                if (report.readOption(.id)) |id| if (id.len != 0) return;
++                var buf: [terminal.osc.program_status.max_msg_bytes]u8 = undefined;
++                var message: std.Io.Writer = .fixed(&buf);
++                report.writeText(.msg, &message) catch return;
++                var title_buf: [terminal.osc.program_status.max_title_bytes]u8 = undefined;
++                var title: std.Io.Writer = .fixed(&title_buf);
++                report.writeText(.title, &title) catch return;
++                self.sendProgramStatus(@tagName(report.state), message.buffered(), title.buffered());
++            },
++        }
++    }
++
+     /// Display a GUI progress report.
+     fn progressReport(self: *StreamHandler, report: terminal.osc.Command.ProgressReport) void {
+         self.surfaceMessageWriter(.{ .progress_report = report });

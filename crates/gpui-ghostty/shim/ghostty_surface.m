@@ -32,7 +32,10 @@ typedef struct gpui_ghostty_surface {
     bool hidden_rendering;
     _Atomic bool alive;
     _Atomic uint64_t frame_count;
+    void (*program_status)(void *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t);
 } gpui_ghostty_surface;
+
+#include "ghostty_status.h"
 
 @implementation GpuiGhosttyView
 - (NSView *)hitTest:(NSPoint)point {
@@ -110,6 +113,7 @@ static void runtime_wakeup(void *userdata) {
 
 static bool runtime_action(ghostty_app_t app, ghostty_target_s target, ghostty_action_s action) {
     (void)app;
+    if (handle_title(target, action)) return true;
     if (action.tag == GHOSTTY_ACTION_RENDER &&
         target.tag == GHOSTTY_TARGET_SURFACE &&
         target.target.surface != NULL) {
@@ -195,7 +199,8 @@ gpui_ghostty_surface *gpui_ghostty_surface_new(
     bool quiet_login,
     void *wakeup_userdata,
     gpui_ghostty_wakeup_cb wakeup,
-    gpui_ghostty_approve_clipboard_cb approve_clipboard
+    gpui_ghostty_approve_clipboard_cb approve_clipboard,
+    void (*program_status)(void *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t)
 ) {
     static dispatch_once_t once;
     static int init_result = -1;
@@ -212,6 +217,7 @@ gpui_ghostty_surface *gpui_ghostty_surface_new(
     state->wakeup_userdata = wakeup_userdata;
     state->wakeup = wakeup;
     state->approve_clipboard = approve_clipboard;
+    state->program_status = program_status;
     state->parent = (NSView *)parent_view;
     state->view = [[GpuiGhosttyView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)];
     [state->view setHidden:YES];

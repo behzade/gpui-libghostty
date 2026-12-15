@@ -29,6 +29,7 @@ unsafe extern "C" {
         wakeup_userdata: *mut c_void,
         wakeup: unsafe extern "C" fn(*mut c_void),
         approve_clipboard: unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> bool,
+        program_status: super::ProgramStatusFn,
     ) -> *mut RawSurface;
     fn gpui_ghostty_surface_linux_free(surface: *mut RawSurface);
     fn gpui_ghostty_surface_linux_tick(surface: *mut RawSurface);
@@ -151,6 +152,7 @@ impl NativeSurface {
                 wakeup.userdata(),
                 native_wakeup,
                 native_clipboard_approval,
+                super::native_program_status,
             )
         };
         let raw = NonNull::new(raw)
@@ -421,6 +423,7 @@ mod tests {
             *mut c_void,
             unsafe extern "C" fn(*mut c_void),
             unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> bool,
+            crate::native::ProgramStatusFn,
         ) -> *mut RawSurface = gpui_ghostty_surface_linux_new;
     }
 
