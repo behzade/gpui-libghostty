@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
 #import <stdlib.h>
@@ -186,6 +187,10 @@ static void runtime_close_surface(void *userdata, bool process_alive) {
     runtime_wakeup(state);
 }
 
+static CGFloat backing_scale(NSView *parent) {
+    return parent.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor;
+}
+
 gpui_ghostty_surface *gpui_ghostty_surface_new(
     void *parent_view,
     const char *working_directory,
@@ -245,7 +250,7 @@ gpui_ghostty_surface *gpui_ghostty_surface_new(
     surface_config.platform_tag = GHOSTTY_PLATFORM_MACOS;
     surface_config.platform.macos.nsview = state->view;
     surface_config.userdata = state;
-    surface_config.scale_factor = state->parent.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor;
+    surface_config.scale_factor = backing_scale(state->parent);
     ghostty_env_var_s environment[] = {
         { .key = "TERM", .value = "xterm-256color" },
         { .key = "COLORTERM", .value = "truecolor" },
@@ -393,6 +398,16 @@ void gpui_ghostty_surface_snapshot_free(uint8_t *pixels) {
     free(pixels);
 }
 
+// Ghostty resizes the drawable but leaves the Metal layer at its initial scale.
+static void sync_layer_scale(CALayer *layer, CGFloat scale) {
+    if (layer == nil || layer.contentsScale == scale) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contentsScale = scale;
+    [layer setNeedsDisplay];
+    [CATransaction commit];
+}
+
 void gpui_ghostty_surface_set_frame(
     gpui_ghostty_surface *state,
     double x,
@@ -403,7 +418,8 @@ void gpui_ghostty_surface_set_frame(
     if (state == NULL || state->surface == NULL) return;
     double parent_height = NSHeight(state->parent.bounds);
     [state->view setFrame:NSMakeRect(x, parent_height - y - height, width, height)];
-    double scale = state->parent.window.backingScaleFactor ?: NSScreen.mainScreen.backingScaleFactor;
+    CGFloat scale = backing_scale(state->parent);
+    sync_layer_scale(state->view.layer, scale);
     ghostty_surface_set_content_scale(state->surface, scale, scale);
     ghostty_surface_set_size(state->surface, (uint32_t)(width * scale), (uint32_t)(height * scale));
     ghostty_surface_refresh(state->surface);
