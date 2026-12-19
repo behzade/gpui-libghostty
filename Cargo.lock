@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-libghostty"
-version = "0.4.1"
+version = "0.4.2-rc.1"
 dependencies = [
  "async-channel",
  "diffy",
