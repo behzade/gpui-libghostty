@@ -86,3 +86,19 @@
          };
      }
  
+@@ -2144,6 +2164,15 @@
+         return surface.core_surface.mouseCaptured();
+     }
+ 
++    /// End an active left press at its last in-surface position. Treat an
++    /// outside release as a drag so it cannot activate a link or prompt.
++    export fn ghostty_surface_left_release_outside(surface: *Surface, mods: c_int) void {
++        const mouse = &surface.core_surface.mouse;
++        if (mouse.click_state[@backingInt(input.MouseButton.left)] != .press) return;
++        mouse.selection_gesture.left_click_dragged = true;
++        _ = ghostty_surface_mouse_button(surface, .release, .left, mods);
++    }
++
+     /// Tell the surface that it needs to schedule a render
+     export fn ghostty_surface_mouse_button(
+         surface: *Surface,

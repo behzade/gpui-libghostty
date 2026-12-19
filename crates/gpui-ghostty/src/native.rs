@@ -287,6 +287,7 @@ mod platform {
             button: c_int,
             modifiers: c_int,
         );
+        fn gpui_ghostty_surface_left_release_outside(surface: *mut RawSurface, modifiers: c_int);
         fn gpui_ghostty_surface_mouse_scroll(
             surface: *mut RawSurface,
             x: f64,
@@ -483,6 +484,13 @@ mod platform {
             // SAFETY: Values cross the adapter ABI by value.
             unsafe {
                 gpui_ghostty_surface_mouse_position(self.raw.as_ptr(), x, y, modifiers.bits())
+            }
+        }
+
+        pub fn left_release_outside(&mut self, modifiers: Modifiers) {
+            // SAFETY: The surface is live and receives the modifiers by value.
+            unsafe {
+                gpui_ghostty_surface_left_release_outside(self.raw.as_ptr(), modifiers.bits())
             }
         }
 

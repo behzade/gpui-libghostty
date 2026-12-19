@@ -51,6 +51,9 @@ jobs:
           python3 .github/scripts/check-ghostty-package.py target/package/gpui-libghostty-*.crate
       - name: Clipboard ABI and approval regression
         run: bash .github/scripts/test-clipboard.sh
+      - name: macOS display scaling and terminal links
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/test-macos.sh
       - name: Frame readiness regression
         if: runner.os == 'Linux'
         run: bash .github/scripts/test-frame-readiness.sh

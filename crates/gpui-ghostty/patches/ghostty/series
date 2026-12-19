@@ -1,6 +1,7 @@
 build.zig.patch
 include/ghostty.h.patch
 pkg/apple-sdk/build.zig.patch
+src/Surface.zig.patch
 src/apprt/embedded.zig.patch
 src/build/SharedDeps.zig.patch
 src/font/SharedGridSet.zig.patch

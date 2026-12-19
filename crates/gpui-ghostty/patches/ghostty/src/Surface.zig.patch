@@ -1,0 +1,147 @@
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -254,12 +254,21 @@
+     /// True if the mouse is hidden
+     hidden: bool = false,
+ 
++    /// The owned target of a link pressed in the embedded macOS terminal.
++    /// The underlying terminal cells can change before the button is released.
++    pressed_link: ?apprt.action.OpenUrl = null,
++
+     /// True if the mouse position is currently over a link.
+     over_link: bool = false,
+ 
+     /// The last x/y in the cursor position for links. We use this to
+     /// only process link hover events when the mouse actually moves cells.
+     link_point: ?terminal.point.Coordinate = null,
++
++    fn clearPressedLink(self: *Mouse, alloc: Allocator) void {
++        if (self.pressed_link) |link| alloc.free(link.url);
++        self.pressed_link = null;
++    }
+ 
+     /// Return the left-click pin only if it still belongs to the active screen.
+     fn activeLeftClickPin(self: *const Mouse, screens: *const terminal.ScreenSet) ?*terminal.Pin {
+@@ -854,6 +863,7 @@
+     self.renderer.deinit();
+     self.renderer_thread.deinit();
+     self.io_thread.deinit();
++    self.mouse.clearPressedLink(self.alloc);
+     self.mouse.selection_gesture.deinit(&self.io.terminal);
+     self.io.deinit();
+ 
+@@ -3482,6 +3492,11 @@
+     }, .{ .forever = {} });
+ 
+     if (!focused) unfocused: {
++        if (builtin.target.os.tag == .macos) {
++            self.mouse.clearPressedLink(self.alloc);
++            self.mouse.click_state[@backingInt(input.MouseButton.left)] = .release;
++        }
++
+         // If we lost focus and we have a keypress, then we want to send a key
+         // release event for it. Depending on the apprt, this CAN result in
+         // duplicate key release events, but that is better than not sending
+@@ -3951,6 +3966,7 @@
+     // cursorPosCallback will also do a mouse report so we don't need to do any
+     // of the logic below.
+     if (button == .left and action == .press) {
++        self.mouse.clearPressedLink(self.alloc);
+         // We could do all the conditionals in one but I find it more
+         // readable as a human to break this one up.
+         if (mods.shift and
+@@ -3980,6 +3996,7 @@
+     }
+ 
+     if (button == .left and action == .release) {
++        defer self.mouse.clearPressedLink(self.alloc);
+         self.renderer_state.mutex.lockUncancelable(global.io());
+         defer self.renderer_state.mutex.unlock(global.io());
+ 
+@@ -4033,11 +4050,16 @@
+         // Handle link clicking. We want to do this before we do mouse
+         // reporting or any other mouse handling because a successfully
+         // clicked link will swallow the event.
+-        if (self.mouse.over_link and !self.mouse.selection_gesture.left_click_dragged) {
++        const check_link = if (builtin.target.os.tag == .macos)
++            self.mouse.pressed_link != null and
++                (!self.isMouseReporting() or (mods.shift and !shift_capture))
++        else
++            self.mouse.over_link;
++        if (check_link and !self.mouse.selection_gesture.left_click_dragged) {
+             // We are holding the renderer lock, but this should just be
+             // a cached value.
+             const pos = release_pos orelse try self.rt_surface.getCursorPos();
+-            if (self.processLinks(pos)) |processed| {
++            if (self.processLinks(pos, .release)) |processed| {
+                 if (processed) return true;
+             } else |err| {
+                 log.warn("error processing links err={}", .{err});
+@@ -4135,6 +4157,14 @@
+                 if (mods.ctrlOrSuper()) .output else .line,
+             },
+         });
++
++        // GPUI can first report Command on mouse down, without any hover
++        // change. Use Ghostty's normal link matching, including Shift bypass.
++        if (builtin.target.os.tag == .macos and
++            (self.mouse.over_link or self.mouseModsWithCapture(self.mouse.mods).equal(input.ctrlOrSuper(.{}))))
++        {
++            _ = self.processLinks(pos, .press) catch false;
++        }
+ 
+         // The gesture owns the standard single/double/triple-click selection
+         // behavior. Surface keeps terminal-surface-specific overrides here.
+@@ -4546,11 +4576,10 @@
+     return final;
+ }
+ 
+-/// Attempt to invoke the action of any link that is under the
+-/// given position.
++/// Resolve the link at the given position for either end of a click.
+ ///
+ /// Requires the renderer state mutex is held.
+-fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
++fn processLinks(self: *Surface, pos: apprt.CursorPos, phase: input.MouseButtonState) !bool {
+     const link = try self.linkAtPos(pos) orelse return false;
+     switch (link.action) {
+         .open => {
+@@ -4564,7 +4593,7 @@
+             defer if (resolved_path) |p| self.alloc.free(p);
+ 
+             const url_to_open = resolved_path orelse str;
+-            try self.openUrl(.{ .kind = .unknown, .url = url_to_open });
++            return self.handleLink(phase, .{ .kind = .unknown, .url = url_to_open });
+         },
+ 
+         ._open_osc8 => {
+@@ -4572,10 +4601,25 @@
+                 log.warn("failed to get URI for OSC8 hyperlink", .{});
+                 return false;
+             };
+-            try self.openUrl(.{ .kind = .osc8, .url = uri });
+-        },
+-    }
+-
++            return self.handleLink(phase, .{ .kind = .osc8, .url = uri });
++        },
++    }
++}
++
++fn handleLink(self: *Surface, phase: input.MouseButtonState, target: apprt.action.OpenUrl) !bool {
++    if (phase == .press) {
++        self.mouse.pressed_link = .{
++            .kind = target.kind,
++            .url = try self.alloc.dupe(u8, target.url),
++        };
++        return true;
++    }
++
++    if (builtin.target.os.tag == .macos) {
++        const pressed = self.mouse.pressed_link orelse return false;
++        if (pressed.kind != target.kind or !std.mem.eql(u8, pressed.url, target.url)) return false;
++    }
++    try self.openUrl(target);
+     return true;
+ }
+ 

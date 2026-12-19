@@ -109,8 +109,40 @@ static void runtime_wakeup(void *userdata) {
     state->wakeup(state->wakeup_userdata);
 }
 
+// Terminal output controls both plain links and OSC 8 targets. Only dispatch web URLs.
+static NSURL *terminal_web_url(ghostty_action_open_url_s link) {
+    if (link.url == NULL || link.len == 0) return nil;
+    NSString *text = [[[NSString alloc] initWithBytes:link.url
+                                              length:link.len
+                                            encoding:NSUTF8StringEncoding] autorelease];
+    if (text == nil ||
+        [text rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound ||
+        [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) {
+        return nil;
+    }
+    NSURL *url = [NSURL URLWithString:text];
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return nil;
+    if (url.host.length == 0 || url.user != nil || url.password != nil) return nil;
+    return url;
+}
+
 static bool runtime_action(ghostty_app_t app, ghostty_target_s target, ghostty_action_s action) {
     (void)app;
+    if (action.tag == GHOSTTY_ACTION_OPEN_URL) {
+        ghostty_action_open_url_s link = action.action.open_url;
+        if (link.kind != GHOSTTY_ACTION_OPEN_URL_KIND_UNKNOWN &&
+            link.kind != GHOSTTY_ACTION_OPEN_URL_KIND_OSC8) return false;
+        NSURL *url = terminal_web_url(link);
+        if (url != nil) {
+            // Ghostty holds its renderer lock while processing a click.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSWorkspace.sharedWorkspace openURL:url];
+            });
+        }
+        // Also consume rejected links so Ghostty cannot retry them with its default opener.
+        return true;
+    }
     if (action.tag == GHOSTTY_ACTION_RENDER &&
         target.tag == GHOSTTY_TARGET_SURFACE &&
         target.target.surface != NULL) {
@@ -485,6 +517,12 @@ void gpui_ghostty_surface_mouse_position(
 ) {
     if (state != NULL && state->surface != NULL) {
         ghostty_surface_mouse_pos(state->surface, x, y, (ghostty_input_mods_e)modifiers);
+    }
+}
+
+void gpui_ghostty_surface_left_release_outside(gpui_ghostty_surface *state, int modifiers) {
+    if (state != NULL && state->surface != NULL) {
+        ghostty_surface_left_release_outside(state->surface, (ghostty_input_mods_e)modifiers);
     }
 }
 

@@ -330,6 +330,16 @@ macro_rules! bind_gpui {
                                 cx.listener(|terminal, event, _, _| terminal.mouse_up(event)),
                             );
                     }
+                    // A release can land in a neighboring pane without changing focus.
+                    #[cfg(target_os = "macos")]
+                    let element = element.on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(|terminal, event: &MouseUpEvent, _, _| {
+                            terminal
+                                .surface
+                                .left_release_outside(modifiers(event.modifiers));
+                        }),
+                    );
                     element.on_scroll_wheel(
                         cx.listener(|terminal, event, _, _| terminal.scroll(event)),
                     )
