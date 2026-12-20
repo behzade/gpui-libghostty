@@ -177,7 +177,9 @@ macro_rules! bind_gpui {
                                 if let Some(title) = wakeup.take_title() {
                                     cx.emit(title);
                                 }
-                                if let Some(report) = wakeup.take_program_status() {
+                                if let Some(report) =
+                                    wakeup.take_program_status(terminal.is_alive())
+                                {
                                     cx.emit(report);
                                 }
                             });

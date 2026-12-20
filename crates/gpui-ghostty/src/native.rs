@@ -3,7 +3,7 @@
 use std::{
     ffi::c_void,
     ptr::NonNull,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -28,9 +28,36 @@ pub struct TerminalTitle(pub String);
 type ProgramStatusFn =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize);
 
+// A prompt can arrive before GPUI reads a report or after it emits one.
+// Keep the lifetime of the latest record even after draining the pending event.
+#[derive(Default)]
+struct RootStatus {
+    pending: Option<ProgramStatus>,
+    transient: bool,
+}
+
+impl RootStatus {
+    fn replace(&mut self, report: ProgramStatus) {
+        self.transient = matches!(report.state.as_str(), "working" | "blocked");
+        self.pending = Some(report);
+    }
+
+    fn expire(&mut self) -> bool {
+        if !self.transient {
+            return false;
+        }
+        self.replace(ProgramStatus {
+            state: "clear".into(),
+            message: String::new(),
+            title: String::new(),
+        });
+        true
+    }
+}
+
 struct NativeCallbacks {
     sender: Sender<()>,
-    status: Sender<ProgramStatus>,
+    status: Mutex<RootStatus>,
     title: Sender<TerminalTitle>,
     approval: OnceLock<ClipboardApprovalCallback>,
 }
@@ -39,21 +66,18 @@ struct NativeCallbacks {
 pub struct NativeWakeup {
     callbacks: Arc<NativeCallbacks>,
     receiver: Receiver<()>,
-    status: Receiver<ProgramStatus>,
     title: Receiver<TerminalTitle>,
 }
 
 impl NativeWakeup {
     fn new() -> Self {
         let (sender, receiver) = async_channel::bounded(1);
-        let (status, reports) = async_channel::bounded(1);
         let (title, titles) = async_channel::bounded(1);
         Self {
-            status: reports,
             title: titles,
             callbacks: Arc::new(NativeCallbacks {
                 sender,
-                status,
+                status: Mutex::default(),
                 title,
                 approval: OnceLock::new(),
             }),
@@ -65,8 +89,12 @@ impl NativeWakeup {
         self.title.try_recv().ok()
     }
 
-    pub fn take_program_status(&self) -> Option<ProgramStatus> {
-        self.status.try_recv().ok()
+    pub fn take_program_status(&self, process_alive: bool) -> Option<ProgramStatus> {
+        let mut status = self.callbacks.status.lock().ok()?;
+        if !process_alive {
+            status.expire();
+        }
+        status.pending.take()
     }
 
     pub async fn wait(&self) {
@@ -124,13 +152,22 @@ unsafe extern "C" fn native_program_status(
     else {
         return;
     };
-    // Reports replace the entire root record. Bound pending work even if a
-    // program writes faster than GPUI can service its wakeups.
-    let _ = callbacks.status.force_send(ProgramStatus {
-        state: state.into(),
-        message: message.into(),
-        title,
-    });
+    let Ok(mut status) = callbacks.status.lock() else {
+        return;
+    };
+    // Ghostty sends this internal marker for OSC 133 A, never as an OSC 7501 state.
+    if state == "prompt" {
+        if !status.expire() {
+            return;
+        }
+    } else {
+        status.replace(ProgramStatus {
+            state: state.into(),
+            message: message.into(),
+            title,
+        });
+    }
+    drop(status);
     let _ = callbacks.sender.try_send(());
 }
 
@@ -870,37 +907,101 @@ mod tests {
         assert!(!approve(&wakeup, 1, c"secret"));
     }
 
+    fn report(wakeup: &NativeWakeup, state: &str) {
+        let text = String::from("OK?");
+        // SAFETY: All inputs live until the callback returns.
+        unsafe {
+            native_program_status(
+                wakeup.userdata(),
+                state.as_ptr(),
+                state.len(),
+                text.as_ptr(),
+                text.len(),
+                b"Task".as_ptr(),
+                4,
+            )
+        };
+    }
+
     #[test]
     fn program_status_wakes_only_its_surface_and_keeps_the_latest_record() {
         let wakeup = NativeWakeup::new();
         let other = NativeWakeup::new();
-        for state in ["working", "blocked"] {
-            let text = String::from("OK?");
-            // SAFETY: All inputs live until the callback returns.
-            unsafe {
-                native_program_status(
-                    wakeup.userdata(),
-                    state.as_ptr(),
-                    state.len(),
-                    text.as_ptr(),
-                    text.len(),
-                    b"Task".as_ptr(),
-                    4,
-                )
-            };
-        }
+        report(&wakeup, "working");
+        report(&wakeup, "blocked");
         assert_eq!(wakeup.receiver.try_recv(), Ok(()));
         assert_eq!(
-            wakeup.take_program_status(),
+            wakeup.take_program_status(true),
             Some(ProgramStatus {
                 state: "blocked".into(),
                 message: "OK?".into(),
                 title: "Task".into(),
             })
         );
-        assert!(wakeup.take_program_status().is_none());
+        assert!(wakeup.take_program_status(true).is_none());
         assert!(other.receiver.is_empty());
-        assert!(other.take_program_status().is_none());
+        assert!(other.take_program_status(true).is_none());
+    }
+
+    #[test]
+    fn prompt_and_exit_clear_pending_or_delivered_transient_status_once() {
+        for state in ["working", "blocked"] {
+            for prompt in [true, false] {
+                for delivered in [true, false] {
+                    let wakeup = NativeWakeup::new();
+                    report(&wakeup, state);
+                    if delivered {
+                        assert_eq!(wakeup.receiver.try_recv(), Ok(()));
+                        assert_eq!(
+                            wakeup.take_program_status(true).expect("report").state,
+                            state
+                        );
+                    }
+                    if prompt {
+                        report(&wakeup, "prompt");
+                        assert_eq!(wakeup.receiver.try_recv(), Ok(()));
+                    }
+                    assert_eq!(
+                        wakeup.take_program_status(prompt),
+                        Some(ProgramStatus {
+                            state: "clear".into(),
+                            message: String::new(),
+                            title: String::new(),
+                        })
+                    );
+                    report(&wakeup, "prompt");
+                    assert!(wakeup.take_program_status(false).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_and_exit_preserve_the_latest_persistent_status() {
+        let wakeup = NativeWakeup::new();
+        for state in ["idle", "done", "error", "clear"] {
+            report(&wakeup, "working");
+            report(&wakeup, state);
+            report(&wakeup, "prompt");
+            assert_eq!(
+                wakeup.take_program_status(false).expect("report").state,
+                state
+            );
+            report(&wakeup, "prompt");
+            assert!(wakeup.take_program_status(false).is_none());
+        }
+    }
+
+    #[test]
+    fn report_after_prompt_replaces_pending_clear() {
+        let wakeup = NativeWakeup::new();
+        report(&wakeup, "blocked");
+        report(&wakeup, "prompt");
+        report(&wakeup, "working");
+        assert_eq!(
+            wakeup.take_program_status(true).expect("report").state,
+            "working"
+        );
     }
 
     #[test]

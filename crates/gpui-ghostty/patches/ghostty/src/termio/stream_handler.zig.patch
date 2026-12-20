@@ -24,12 +24,25 @@
      }
  
      /// Record a Kitty clipboard protocol session grant so future
-@@ -1941,8 +1942,38 @@
-         // Note: we don't have to do a queueRender here because every
-         // processed stream will queue a render once it is done processing
-         // the read() syscall.
-+    }
+@@ -1493,11 +1494,13 @@
+                 self.surfaceMessageWriter(.{ .stop_command = code });
+             },
+ 
++            // OSC 133 A expires only transient root states, in stream order.
++            .fresh_line_new_prompt => self.sendProgramStatus("prompt", "", ""),
 +
+             // Handled by Terminal, no special handling by us
+             .end_prompt_start_input,
+             .end_prompt_start_input_terminate_eol,
+             .fresh_line,
+-            .fresh_line_new_prompt,
+             .new_command,
+             .prompt_start,
+             => {},
+@@ -1943,6 +1946,35 @@
+         // the read() syscall.
+     }
+ 
 +    // The embedded surface's userdata is immutable for the IO thread's lifetime.
 +    // The host copies the slices synchronously before the parser reuses them.
 +    extern fn gpui_ghostty_program_status(?*anyopaque, [*]const u8, usize, [*]const u8, usize, [*]const u8, usize) void;
@@ -39,13 +52,12 @@
 +            self.surface_mailbox.surface.rt_surface.userdata,
 +            state.ptr, state.len, message.ptr, message.len, title.ptr, title.len,
 +        );
-     }
- 
++    }
++
 +    fn programStatus(self: *StreamHandler, cmd: terminal.osc.Command.ProgramStatus) void {
 +        switch (cmd) {
-+            .query => |terminator| switch (terminator) {
-+                inline else => |t| self.messageWriter(.{ .write_stable = "\x1b]7501;" ++ terminal.osc.program_status.query_reply ++ comptime t.string() }),
-+            },
++            // Root-only forwarding is insufficient to advertise OSC 7501 support.
++            .query => {},
 +            .report => |report| {
 +                // A child record must never replace or clear the root badge.
 +                if (report.readOption(.id)) |id| if (id.len != 0) return;
