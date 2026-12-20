@@ -105,6 +105,16 @@ options.clipboard_approval = Some(Arc::new(|request| {
 }));
 ```
 
+## OSC 7501 program status (fork)
+
+Subscribe to `gpui_libghostty::ProgramStatus` on the `Terminal` entity. Each
+update replaces the root record. The event contains `state`, `title` and
+`message`. Subscribe to `gpui_libghostty::TerminalTitle` separately for the
+ordinary OSC 0/2 title. Treat all titles and messages as untrusted text.
+Remove the status record on `clear`.
+The adapter answers support queries, ignores named child records and keeps
+only the latest pending update per terminal, even before the first render.
+
 ## Example
 
 Run the standalone Neovim example from this repository:

@@ -12,8 +12,26 @@ use std::ffi::{CStr, CString};
 use crate::clipboard::{ClipboardApproval, ClipboardApprovalCallback, ClipboardOperation};
 use async_channel::{Receiver, Sender};
 
+/// Latest OSC 7501 root record for a terminal. `clear` removes the record.
+/// The message is decoded, untrusted text from the terminal program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramStatus {
+    pub state: String,
+    pub message: String,
+    pub title: String,
+}
+
+/// The ordinary terminal title (OSC 0/2), independent of program status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalTitle(pub String);
+
+type ProgramStatusFn =
+    unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize);
+
 struct NativeCallbacks {
     sender: Sender<()>,
+    status: Sender<ProgramStatus>,
+    title: Sender<TerminalTitle>,
     approval: OnceLock<ClipboardApprovalCallback>,
 }
 
@@ -21,18 +39,34 @@ struct NativeCallbacks {
 pub struct NativeWakeup {
     callbacks: Arc<NativeCallbacks>,
     receiver: Receiver<()>,
+    status: Receiver<ProgramStatus>,
+    title: Receiver<TerminalTitle>,
 }
 
 impl NativeWakeup {
     fn new() -> Self {
         let (sender, receiver) = async_channel::bounded(1);
+        let (status, reports) = async_channel::bounded(1);
+        let (title, titles) = async_channel::bounded(1);
         Self {
+            status: reports,
+            title: titles,
             callbacks: Arc::new(NativeCallbacks {
                 sender,
+                status,
+                title,
                 approval: OnceLock::new(),
             }),
             receiver,
         }
+    }
+
+    pub fn take_title(&self) -> Option<TerminalTitle> {
+        self.title.try_recv().ok()
+    }
+
+    pub fn take_program_status(&self) -> Option<ProgramStatus> {
+        self.status.try_recv().ok()
     }
 
     pub async fn wait(&self) {
@@ -54,6 +88,50 @@ impl NativeWakeup {
     fn userdata(&self) -> *mut c_void {
         Arc::as_ptr(&self.callbacks).cast_mut().cast()
     }
+}
+
+unsafe extern "C" fn native_program_status(
+    userdata: *mut c_void,
+    state: *const u8,
+    len: usize,
+    message: *const u8,
+    message_len: usize,
+    title: *const u8,
+    title_len: usize,
+) {
+    // SAFETY: The surface owns the callbacks through IO thread shutdown.
+    // Both event types supply a valid title slice for this call.
+    let (callbacks, title) = unsafe {
+        (
+            &*userdata.cast::<NativeCallbacks>(),
+            std::slice::from_raw_parts(title, title_len),
+        )
+    };
+    let title = String::from_utf8_lossy(title).into_owned();
+    if state.is_null() {
+        let _ = callbacks.title.force_send(TerminalTitle(title));
+        let _ = callbacks.sender.try_send(());
+        return;
+    }
+    // SAFETY: For a status report Zig also lends state and message slices.
+    let (state, message) = unsafe {
+        (
+            std::slice::from_raw_parts(state, len),
+            std::slice::from_raw_parts(message, message_len),
+        )
+    };
+    let (Ok(state), Ok(message)) = (std::str::from_utf8(state), std::str::from_utf8(message))
+    else {
+        return;
+    };
+    // Reports replace the entire root record. Bound pending work even if a
+    // program writes faster than GPUI can service its wakeups.
+    let _ = callbacks.status.force_send(ProgramStatus {
+        state: state.into(),
+        message: message.into(),
+        title,
+    });
+    let _ = callbacks.sender.try_send(());
 }
 
 unsafe extern "C" fn native_wakeup(userdata: *mut c_void) {
@@ -237,6 +315,7 @@ mod platform {
             wakeup_userdata: *mut c_void,
             wakeup: unsafe extern "C" fn(*mut c_void),
             approve_clipboard: unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> bool,
+            program_status: ProgramStatusFn,
         ) -> *mut RawSurface;
         fn gpui_ghostty_surface_free(surface: *mut RawSurface);
         fn gpui_ghostty_surface_tick(surface: *mut RawSurface);
@@ -337,6 +416,7 @@ mod platform {
                     wakeup.userdata(),
                     native_wakeup,
                     native_clipboard_approval,
+                    native_program_status,
                 )
             };
             let raw = NonNull::new(raw).ok_or("libghostty could not create a terminal surface")?;
@@ -558,6 +638,7 @@ mod platform {
                 *mut c_void,
                 unsafe extern "C" fn(*mut c_void),
                 unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> bool,
+                ProgramStatusFn,
             ) -> *mut RawSurface = gpui_ghostty_surface_new;
         }
 
@@ -787,6 +868,39 @@ mod tests {
         assert!(!approve(&wakeup, 1, c"secret"));
         wakeup.init_clipboard_approval(Some(Arc::new(|_| panic!("policy failure"))));
         assert!(!approve(&wakeup, 1, c"secret"));
+    }
+
+    #[test]
+    fn program_status_wakes_only_its_surface_and_keeps_the_latest_record() {
+        let wakeup = NativeWakeup::new();
+        let other = NativeWakeup::new();
+        for state in ["working", "blocked"] {
+            let text = String::from("OK?");
+            // SAFETY: All inputs live until the callback returns.
+            unsafe {
+                native_program_status(
+                    wakeup.userdata(),
+                    state.as_ptr(),
+                    state.len(),
+                    text.as_ptr(),
+                    text.len(),
+                    b"Task".as_ptr(),
+                    4,
+                )
+            };
+        }
+        assert_eq!(wakeup.receiver.try_recv(), Ok(()));
+        assert_eq!(
+            wakeup.take_program_status(),
+            Some(ProgramStatus {
+                state: "blocked".into(),
+                message: "OK?".into(),
+                title: "Task".into(),
+            })
+        );
+        assert!(wakeup.take_program_status().is_none());
+        assert!(other.receiver.is_empty());
+        assert!(other.take_program_status().is_none());
     }
 
     #[test]

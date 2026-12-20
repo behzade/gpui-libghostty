@@ -184,7 +184,7 @@ static void test_surface(void) {
                           "read -r; printf \"\\033[?1000h\\033[?1006h\\033[4;1Hcaptured\"; "
                           "exec /bin/sleep 30'";
     gpui_ghostty_surface *s = gpui_ghostty_surface_new(
-        view, "/", command, false, NULL, true, view, wakeup, NULL);
+        view, "/", command, false, NULL, true, view, wakeup, NULL, NULL);
     assert(s);
     gpui_ghostty_surface_set_frame(s, 0, 0, 600, 200);
     gpui_ghostty_surface_set_focus(s, true);

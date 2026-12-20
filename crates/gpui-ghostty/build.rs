@@ -31,6 +31,7 @@ const LINUX_GHOSTTY_BUILD_OPTIONS: &[&str] = &["-Drenderer=opengl", "-Dcpu=basel
 
 fn main() {
     println!("cargo:rerun-if-changed=shim/ghostty_clipboard.h");
+    println!("cargo:rerun-if-changed=shim/ghostty_status.h");
     println!("cargo:rerun-if-changed=shim/ghostty_surface.m");
     println!("cargo:rerun-if-changed=shim/ghostty_surface_linux.c");
     println!("cargo:rerun-if-changed=upstream");

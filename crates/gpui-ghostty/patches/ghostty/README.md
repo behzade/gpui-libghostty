@@ -23,6 +23,8 @@ vendored Ghostty tree:
 - `src/renderer/Metal.zig`: reject the OpenGL platform tag.
 - `src/font/{embedded,SharedGridSet}.zig`: omit bundled fallback/test fonts;
   use system emoji fonts.
+- `src/termio/stream_handler.zig`: answer OSC 7501 queries, forward decoded
+  root records to GPUI and clear the record on a full terminal reset.
 - `src/termio/Exec.zig`: consume `GHOSTTY_QUIET_LOGIN` per surface, preserve
   `.hushlogin`, and remove our marker from child environments.
 

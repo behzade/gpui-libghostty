@@ -14,3 +14,4 @@ src/renderer/metal/shaders.zig.patch
 src/renderer/opengl/Device.zig.patch
 src/renderer/opengl/Frame.zig.patch
 src/termio/Exec.zig.patch
+src/termio/stream_handler.zig.patch
