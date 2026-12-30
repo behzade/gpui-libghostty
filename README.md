@@ -105,20 +105,33 @@ options.clipboard_approval = Some(Arc::new(|request| {
 }));
 ```
 
+### Selected text
+
+Call `terminal.read(cx).selected_text()` to read the current selection on
+demand. It returns `None` if there is no text and leaves the clipboard unchanged.
+
 ## OSC 7501 program status
 
-Subscribe to `gpui_libghostty::ProgramStatus` on the `Terminal` entity. Each
-update replaces the root record. The event contains `state`, `title` and
-`message`. Subscribe to `gpui_libghostty::TerminalTitle` separately for the
-ordinary OSC 0/2 title. Treat all titles and messages as untrusted text.
+Subscribe to `gpui_libghostty::ProgramStatus` on the `Terminal` entity.
+Each event gives you the full set of current records for that terminal.
+Several reports can arrive in one update. An empty set clears the display.
 
-Remove the record on `clear`. A full reset always sends `clear`. When the
-terminal process exits or a new shell prompt starts (OSC 133 A), the adapter
-clears `working` and `blocked` and keeps `done`, `error` and `idle`.
+- Use `status.get("")` for the root or `status.get("build/test")` for a named
+  record. A child can need input while its parent is idle.
+- `status.records()` lists records from least to most recently updated. Each
+  record has an id, state, title, message, optional app, kind and progress.
+  `status.app(id)` looks for an app on the record and then on its ancestors.
+- Treat titles and messages as untrusted plain text. Subscribe separately to
+  `gpui_libghostty::TerminalTitle` for the ordinary OSC 0/2 window title.
 
-The adapter keeps only the latest pending update per terminal, even before
-the first render. It ignores named records and leaves support queries
-unanswered until it can handle the full protocol.
+Each report replaces one record. A named clear removes that record and its
+descendants. A root clear or full reset removes all records. A new shell
+prompt (OSC 133 A) or process exit clears working and blocked records and
+keeps idle, done and error records.
+
+The adapter answers [OSC 7501 support queries](https://www.superlogical.com/rex/docs/build/program-status)
+and keeps up to 256 records per terminal. At capacity, a new id replaces
+the least recently updated record.
 
 ## Example
 
