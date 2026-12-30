@@ -91,6 +91,11 @@ macro_rules! bind_gpui {
                     self.surface.is_alive()
                 }
 
+                /// Read the current selection on demand without using the clipboard.
+                pub fn selected_text(&self) -> Option<String> {
+                    self.surface.selected_text()
+                }
+
                 /// Insert trusted text without changing focus or using the system clipboard.
                 pub fn send_text(&mut self, text: &std::ffi::CStr) {
                     self.surface.text(text);

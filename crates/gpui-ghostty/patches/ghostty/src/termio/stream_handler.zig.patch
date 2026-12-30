@@ -20,7 +20,7 @@
  
          // Clear the progress bar
          self.progressReport(.{ .state = .remove });
-+        self.sendProgramStatus("clear", "", "");
++        self.sendProgramStatus(.{ .state = .init("clear") });
      }
  
      /// Record a Kitty clipboard protocol session grant so future
@@ -28,8 +28,8 @@
                  self.surfaceMessageWriter(.{ .stop_command = code });
              },
  
-+            // OSC 133 A expires only transient root states, in stream order.
-+            .fresh_line_new_prompt => self.sendProgramStatus("prompt", "", ""),
++            // OSC 133 A expires transient states, in stream order.
++            .fresh_line_new_prompt => self.sendProgramStatus(.{ .state = .init("prompt") }),
 +
              // Handled by Terminal, no special handling by us
              .end_prompt_start_input,
@@ -39,35 +39,61 @@
              .new_command,
              .prompt_start,
              => {},
-@@ -1943,6 +1946,35 @@
+@@ -1943,6 +1946,61 @@
          // the read() syscall.
      }
  
-+    // The embedded surface's userdata is immutable for the IO thread's lifetime.
-+    // The host copies the slices synchronously before the parser reuses them.
-+    extern fn gpui_ghostty_program_status(?*anyopaque, [*]const u8, usize, [*]const u8, usize, [*]const u8, usize) void;
++    // Borrowed only for the synchronous callback. Keep in sync with Rust's NativeReport.
++    const StatusText = extern struct {
++        ptr: [*]const u8,
++        len: usize,
 +
-+    fn sendProgramStatus(self: *StreamHandler, state: []const u8, message: []const u8, title: []const u8) void {
-+        gpui_ghostty_program_status(
-+            self.surface_mailbox.surface.rt_surface.userdata,
-+            state.ptr, state.len, message.ptr, message.len, title.ptr, title.len,
-+        );
++        fn init(text: []const u8) StatusText {
++            return .{ .ptr = text.ptr, .len = text.len };
++        }
++    };
++
++    const StatusReport = extern struct {
++        state: StatusText,
++        id: StatusText = .init(""),
++        app: StatusText = .init(""),
++        kind: StatusText = .init(""),
++        message: StatusText = .init(""),
++        title: StatusText = .init(""),
++        progress: u8 = 255,
++    };
++
++    extern fn gpui_ghostty_program_status(?*anyopaque, *const StatusReport) void;
++
++    fn sendProgramStatus(self: *StreamHandler, report: StatusReport) void {
++        gpui_ghostty_program_status(self.surface_mailbox.surface.rt_surface.userdata, &report);
 +    }
 +
 +    fn programStatus(self: *StreamHandler, cmd: terminal.osc.Command.ProgramStatus) void {
 +        switch (cmd) {
-+            // Root-only forwarding is insufficient to advertise OSC 7501 support.
-+            .query => {},
++            .query => |terminator| {
++                const reply = "\x1b]7501;" ++ terminal.osc.program_status.query_reply;
++                self.messageWriter(.{ .write_stable = switch (terminator) {
++                    .bel => reply ++ "\x07",
++                    .st => reply ++ "\x1b\\",
++                } });
++            },
 +            .report => |report| {
-+                // A child record must never replace or clear the root badge.
-+                if (report.readOption(.id)) |id| if (id.len != 0) return;
 +                var buf: [terminal.osc.program_status.max_msg_bytes]u8 = undefined;
 +                var message: std.Io.Writer = .fixed(&buf);
 +                report.writeText(.msg, &message) catch return;
 +                var title_buf: [terminal.osc.program_status.max_title_bytes]u8 = undefined;
 +                var title: std.Io.Writer = .fixed(&title_buf);
 +                report.writeText(.title, &title) catch return;
-+                self.sendProgramStatus(@tagName(report.state), message.buffered(), title.buffered());
++                self.sendProgramStatus(.{
++                    .state = .init(@tagName(report.state)),
++                    .id = .init(report.readOption(.id) orelse ""),
++                    .app = .init(report.readOption(.app) orelse ""),
++                    .kind = .init(if (report.readOption(.kind)) |kind| @tagName(kind) else ""),
++                    .message = .init(message.buffered()),
++                    .title = .init(title.buffered()),
++                    .progress = report.readOption(.progress) orelse 255,
++                });
 +            },
 +        }
 +    }

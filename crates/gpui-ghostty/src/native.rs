@@ -12,52 +12,35 @@ use std::ffi::{CStr, CString};
 use crate::clipboard::{ClipboardApproval, ClipboardApprovalCallback, ClipboardOperation};
 use async_channel::{Receiver, Sender};
 
-/// Latest OSC 7501 root record for a terminal. `clear` removes the record.
-/// The message is decoded, untrusted text from the terminal program.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProgramStatus {
-    pub state: String,
-    pub message: String,
-    pub title: String,
-}
+use crate::status::{ProgramRecord, ProgramState, ProgramStatus, StatusStore};
 
 /// The ordinary terminal title (OSC 0/2), independent of program status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalTitle(pub String);
 
-type ProgramStatusFn =
-    unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, *const u8, usize);
-
-// A prompt can arrive before GPUI reads a report or after it emits one.
-// Keep the lifetime of the latest record even after draining the pending event.
-#[derive(Default)]
-struct RootStatus {
-    pending: Option<ProgramStatus>,
-    transient: bool,
+// Matches StatusText and StatusReport in the Ghostty stream handler patch.
+#[repr(C)]
+struct NativeText {
+    ptr: *const u8,
+    len: usize,
 }
 
-impl RootStatus {
-    fn replace(&mut self, report: ProgramStatus) {
-        self.transient = matches!(report.state.as_str(), "working" | "blocked");
-        self.pending = Some(report);
-    }
-
-    fn expire(&mut self) -> bool {
-        if !self.transient {
-            return false;
-        }
-        self.replace(ProgramStatus {
-            state: "clear".into(),
-            message: String::new(),
-            title: String::new(),
-        });
-        true
-    }
+#[repr(C)]
+struct NativeReport {
+    state: NativeText,
+    id: NativeText,
+    app: NativeText,
+    kind: NativeText,
+    message: NativeText,
+    title: NativeText,
+    progress: u8,
 }
+
+type ProgramStatusFn = unsafe extern "C" fn(*mut c_void, *const NativeReport, *const u8, usize);
 
 struct NativeCallbacks {
     sender: Sender<()>,
-    status: Mutex<RootStatus>,
+    status: Mutex<StatusStore>,
     title: Sender<TerminalTitle>,
     approval: OnceLock<ClipboardApprovalCallback>,
 }
@@ -90,11 +73,7 @@ impl NativeWakeup {
     }
 
     pub fn take_program_status(&self, process_alive: bool) -> Option<ProgramStatus> {
-        let mut status = self.callbacks.status.lock().ok()?;
-        if !process_alive {
-            status.expire();
-        }
-        status.pending.take()
+        self.callbacks.status.lock().ok()?.take(process_alive)
     }
 
     pub async fn wait(&self) {
@@ -120,55 +99,83 @@ impl NativeWakeup {
 
 unsafe extern "C" fn native_program_status(
     userdata: *mut c_void,
-    state: *const u8,
-    len: usize,
-    message: *const u8,
-    message_len: usize,
+    report: *const NativeReport,
     title: *const u8,
     title_len: usize,
 ) {
-    // SAFETY: The surface owns the callbacks through IO thread shutdown.
-    // Both event types supply a valid title slice for this call.
-    let (callbacks, title) = unsafe {
-        (
-            &*userdata.cast::<NativeCallbacks>(),
-            std::slice::from_raw_parts(title, title_len),
-        )
-    };
-    let title = String::from_utf8_lossy(title).into_owned();
-    if state.is_null() {
-        let _ = callbacks.title.force_send(TerminalTitle(title));
+    // SAFETY: NativeSurface owns the callbacks through IO thread shutdown.
+    let callbacks = unsafe { &*userdata.cast::<NativeCallbacks>() };
+    // SAFETY: The shim passes either a borrowed Zig report or an OSC 0/2 title.
+    let Some(report) = (unsafe { report.as_ref() }) else {
+        // SAFETY: The title is valid for this call and non-null even if empty.
+        let bytes = unsafe { std::slice::from_raw_parts(title, title_len) };
+        let _ = callbacks
+            .title
+            .force_send(TerminalTitle(String::from_utf8_lossy(bytes).into_owned()));
         let _ = callbacks.sender.try_send(());
         return;
-    }
-    // SAFETY: For a status report Zig also lends state and message slices.
-    let (state, message) = unsafe {
-        (
-            std::slice::from_raw_parts(state, len),
-            std::slice::from_raw_parts(message, message_len),
-        )
     };
-    let (Ok(state), Ok(message)) = (std::str::from_utf8(state), std::str::from_utf8(message))
-    else {
-        return;
+    // SAFETY: Each field borrows a validated, non-null UTF-8 slice for this
+    // synchronous call. Copy anything retained before the parser reuses it.
+    let text = |field: &NativeText| {
+        let bytes = unsafe { std::slice::from_raw_parts(field.ptr, field.len) };
+        std::str::from_utf8(bytes).unwrap_or_default()
     };
+    let optional = |field: &NativeText| (!text(field).is_empty()).then(|| text(field).to_owned());
     let Ok(mut status) = callbacks.status.lock() else {
         return;
     };
-    // Ghostty sends this internal marker for OSC 133 A, never as an OSC 7501 state.
-    if state == "prompt" {
-        if !status.expire() {
-            return;
+    let changed = match text(&report.state) {
+        "prompt" => status.expire(),
+        "clear" => status.clear(text(&report.id)),
+        state => {
+            let state = match state {
+                "working" => ProgramState::Working,
+                "blocked" => ProgramState::Blocked,
+                "done" => ProgramState::Done,
+                "error" => ProgramState::Error,
+                "idle" => ProgramState::Idle,
+                _ => return,
+            };
+            status.replace(ProgramRecord {
+                state,
+                id: text(&report.id).to_owned(),
+                app: optional(&report.app),
+                kind: optional(&report.kind),
+                progress: (report.progress <= 100).then_some(report.progress),
+                message: text(&report.message).to_owned(),
+                title: text(&report.title).to_owned(),
+            });
+            true
         }
-    } else {
-        status.replace(ProgramStatus {
-            state: state.into(),
-            message: message.into(),
-            title,
-        });
-    }
+    };
     drop(status);
-    let _ = callbacks.sender.try_send(());
+    if changed {
+        let _ = callbacks.sender.try_send(());
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+unsafe fn selected_text(surface: *mut c_void) -> Option<String> {
+    unsafe extern "C" {
+        fn gpui_ghostty_surface_read_selection(
+            surface: *mut c_void,
+            userdata: *mut c_void,
+            copy: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        );
+    }
+    unsafe extern "C" fn copy(result: *mut c_void, data: *const u8, len: usize) {
+        // SAFETY: The shim lends the selection until this callback returns.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        // SAFETY: result exclusively borrows the caller's local variable.
+        unsafe {
+            *result.cast::<Option<String>>() = Some(String::from_utf8_lossy(bytes).into_owned())
+        };
+    }
+    let mut result = None;
+    // SAFETY: The caller owns a live surface. The shim never retains result.
+    unsafe { gpui_ghostty_surface_read_selection(surface, (&raw mut result).cast(), copy) };
+    result
 }
 
 unsafe extern "C" fn native_wakeup(userdata: *mut c_void) {
@@ -590,6 +597,11 @@ mod platform {
             }
         }
 
+        pub fn selected_text(&self) -> Option<String> {
+            // SAFETY: self owns the surface on the UI thread.
+            unsafe { super::selected_text(self.raw.as_ptr().cast()) }
+        }
+
         pub fn text(&mut self, text: &CStr) {
             // SAFETY: The bytes remain valid for the duration of the call.
             unsafe {
@@ -765,6 +777,9 @@ impl NativeSurface {
     ) -> bool {
         false
     }
+    pub fn selected_text(&self) -> Option<String> {
+        None
+    }
     pub fn text(&mut self, _text: &CStr) {}
     pub fn mouse_position(&mut self, _x: f64, _y: f64, _modifiers: Modifiers) {}
     pub fn mouse_button(
@@ -907,103 +922,6 @@ mod tests {
         assert!(!approve(&wakeup, 1, c"secret"));
     }
 
-    fn report(wakeup: &NativeWakeup, state: &str) {
-        let text = String::from("OK?");
-        // SAFETY: All inputs live until the callback returns.
-        unsafe {
-            native_program_status(
-                wakeup.userdata(),
-                state.as_ptr(),
-                state.len(),
-                text.as_ptr(),
-                text.len(),
-                b"Task".as_ptr(),
-                4,
-            )
-        };
-    }
-
-    #[test]
-    fn program_status_wakes_only_its_surface_and_keeps_the_latest_record() {
-        let wakeup = NativeWakeup::new();
-        let other = NativeWakeup::new();
-        report(&wakeup, "working");
-        report(&wakeup, "blocked");
-        assert_eq!(wakeup.receiver.try_recv(), Ok(()));
-        assert_eq!(
-            wakeup.take_program_status(true),
-            Some(ProgramStatus {
-                state: "blocked".into(),
-                message: "OK?".into(),
-                title: "Task".into(),
-            })
-        );
-        assert!(wakeup.take_program_status(true).is_none());
-        assert!(other.receiver.is_empty());
-        assert!(other.take_program_status(true).is_none());
-    }
-
-    #[test]
-    fn prompt_and_exit_clear_pending_or_delivered_transient_status_once() {
-        for state in ["working", "blocked"] {
-            for prompt in [true, false] {
-                for delivered in [true, false] {
-                    let wakeup = NativeWakeup::new();
-                    report(&wakeup, state);
-                    if delivered {
-                        assert_eq!(wakeup.receiver.try_recv(), Ok(()));
-                        assert_eq!(
-                            wakeup.take_program_status(true).expect("report").state,
-                            state
-                        );
-                    }
-                    if prompt {
-                        report(&wakeup, "prompt");
-                        assert_eq!(wakeup.receiver.try_recv(), Ok(()));
-                    }
-                    assert_eq!(
-                        wakeup.take_program_status(prompt),
-                        Some(ProgramStatus {
-                            state: "clear".into(),
-                            message: String::new(),
-                            title: String::new(),
-                        })
-                    );
-                    report(&wakeup, "prompt");
-                    assert!(wakeup.take_program_status(false).is_none());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn prompt_and_exit_preserve_the_latest_persistent_status() {
-        let wakeup = NativeWakeup::new();
-        for state in ["idle", "done", "error", "clear"] {
-            report(&wakeup, "working");
-            report(&wakeup, state);
-            report(&wakeup, "prompt");
-            assert_eq!(
-                wakeup.take_program_status(false).expect("report").state,
-                state
-            );
-            report(&wakeup, "prompt");
-            assert!(wakeup.take_program_status(false).is_none());
-        }
-    }
-
-    #[test]
-    fn report_after_prompt_replaces_pending_clear() {
-        let wakeup = NativeWakeup::new();
-        report(&wakeup, "blocked");
-        report(&wakeup, "prompt");
-        report(&wakeup, "working");
-        assert_eq!(
-            wakeup.take_program_status(true).expect("report").state,
-            "working"
-        );
-    }
-
     #[test]
     fn native_wakeup_coalesces_duplicate_signals() {
         let wakeup = NativeWakeup::new();
@@ -1017,3 +935,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "status_tests.rs"]
+mod status_tests;

@@ -165,6 +165,67 @@ static void exercise_clicks(gpui_ghostty_surface *s, CGFloat scale) {
     expect_opened(@[targets[0]]);
 }
 
+typedef struct { const uint8_t *ptr; size_t len; } StatusText;
+typedef struct {
+    StatusText state, id, app, kind, message, title;
+    uint8_t progress;
+} StatusReport;
+
+static void expect_field(StatusText field, const char *expected) {
+    assert(field.len == strlen(expected) && !memcmp(field.ptr, expected, field.len));
+}
+
+static atomic_bool saw_named_record;
+
+static void status_callback(void *userdata, const void *raw, const uint8_t *title, size_t len) {
+    (void)userdata;
+    (void)title;
+    (void)len;
+    if (!raw) return;
+    const StatusReport *report = raw;
+    if (!report->id.len) return;
+    expect_field(report->state, "blocked");
+    expect_field(report->id, "build/test");
+    expect_field(report->app, "cargo");
+    expect_field(report->kind, "auth");
+    expect_field(report->message, "OK?");
+    expect_field(report->title, "Task");
+    assert(report->progress == 45);
+    atomic_store(&saw_named_record, true);
+}
+
+static void selected(void *userdata, const uint8_t *text, size_t len) {
+    assert(len >= 8 && memmem(text, len, "verified", 8));
+    *(bool *)userdata = true;
+}
+
+static void test_program_status_and_selection(NSView *view) {
+    // Read the exact response from the PTY, including each query's terminator.
+    const char *command = "/bin/bash --noprofile --norc -c 'stty raw -echo; "
+        "printf \"\\033]7501;state=blocked:id=build/test:app=cargo:kind=auth:"
+        "progress=45:msg=T0s/:title=VGFzaw==\\007\"; "
+        "for end in \"\\007\" \"\\033\\\\\\\\\"; do "
+        "printf -v reply \"\\033]7501;?:states=idle,working,done,blocked,error:"
+        "kinds=permission,question,auth$end\"; "
+        "printf \"\\033]7501;?$end\"; "
+        "IFS= read -r -t 3 -n ${#reply} actual || exit 1; "
+        "[[ $actual == \"$reply\" ]] || exit 2; done; "
+        "printf verified; exec /bin/sleep 30'";
+    gpui_ghostty_surface *s = gpui_ghostty_surface_new(
+        view, "/", command, false, NULL, true, view, wakeup, NULL, status_callback);
+    assert(s);
+    gpui_ghostty_surface_set_frame(s, 0, 0, 600, 200);
+    wait_for_text(s, "verified");
+    assert(atomic_load(&saw_named_record));
+    bool copied = false;
+    gpui_ghostty_surface_read_selection(s, &copied, selected);
+    assert(!copied);
+    assert(ghostty_surface_binding_action(s->surface, "select_all", strlen("select_all")));
+    gpui_ghostty_surface_read_selection(s, &copied, selected);
+    assert(copied);
+    gpui_ghostty_surface_free(s);
+}
+
 static void test_surface(void) {
     if (!MTLCreateSystemDefaultDevice() || !NSScreen.mainScreen) {
         fprintf(stderr, "::warning::Skipped native frame and click checks (requires a display and Metal)\n");
@@ -197,6 +258,7 @@ static void test_surface(void) {
     assert(s->view.layer.contentsScale == scale);
     exercise_clicks(s, scale);
     gpui_ghostty_surface_free(s);
+    test_program_status_and_selection(view);
     [view release];
 }
 

@@ -10,10 +10,12 @@
 mod adapter;
 mod clipboard;
 mod native;
+mod status;
 mod terminal;
 
 pub use clipboard::{ClipboardApproval, ClipboardApprovalCallback, ClipboardOperation};
-pub use native::{ProgramStatus, TerminalTitle};
+pub use native::TerminalTitle;
+pub use status::{ProgramRecord, ProgramState, ProgramStatus};
 pub use terminal::{TerminalColor, TerminalConfiguration, TerminalOptions, TerminalTheme};
 
 /// Implementation details used by `bind_gpui!`; not a standalone public API.

@@ -37,10 +37,11 @@ typedef struct gpui_ghostty_surface {
     bool hidden_rendering;
     _Atomic bool alive;
     _Atomic uint64_t frame_count;
-    void (*program_status)(void *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t);
+    void (*program_status)(void *, const void *, const uint8_t *, size_t);
 } gpui_ghostty_surface;
 
 #include "ghostty_status.h"
+#include "ghostty_selection.h"
 
 static pthread_once_t ghostty_once = PTHREAD_ONCE_INIT;
 static int ghostty_init_result = -1;
@@ -194,7 +195,7 @@ gpui_ghostty_surface *gpui_ghostty_surface_linux_new(
     void *wakeup_userdata,
     gpui_ghostty_wakeup_cb wakeup,
     gpui_ghostty_approve_clipboard_cb approve_clipboard,
-    void (*program_status)(void *, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t)
+    void (*program_status)(void *, const void *, const uint8_t *, size_t)
 ) {
     pthread_once(&ghostty_once, initialize_ghostty);
     if (ghostty_init_result != GHOSTTY_SUCCESS || platform_userdata == NULL ||

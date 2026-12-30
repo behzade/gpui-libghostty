@@ -302,6 +302,11 @@ impl NativeSurface {
         }
     }
 
+    pub fn selected_text(&self) -> Option<String> {
+        // SAFETY: self owns the surface on the UI thread.
+        unsafe { super::selected_text(self.raw.as_ptr().cast()) }
+    }
+
     pub fn text(&mut self, text: &CStr) {
         unsafe {
             gpui_ghostty_surface_linux_text(self.raw.as_ptr(), text.as_ptr(), text.to_bytes().len())
